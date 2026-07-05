@@ -1,0 +1,8 @@
+[browser]
+gatherUsageStats = false
+
+[client]
+# "viewer" mode natively hides deploy button, main menu, AND sidebar collapse button
+# before the page renders — no CSS hack, no flash
+toolbarMode = "viewer"
+showSidebarNavigation = false

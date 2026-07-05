@@ -280,7 +280,7 @@ ENGINES = {
     "ChatGPT":    {"color":"#10a37f","icon":"🤖","accent":"rgba(16,163,127,", "model":"gpt-4o"},
     "Gemini":     {"color":"#4285f4","icon":"✨","accent":"rgba(66,133,244,",  "model":"gemini-2.5-flash"},
     "Perplexity": {"color":"#ff6b35","icon":"🔮","accent":"rgba(255,107,53,",  "model":"sonar"},
-    "Claude":     {"color":"#cc785c","icon":"🧠","accent":"rgba(204,120,92,",  "model":"claude-sonnet-4-20250514"},
+    "Claude":     {"color":"#cc785c","icon":"🧠","accent":"rgba(204,120,92,",  "model":"claude-sonnet-4-6"},
 }
 INTENT_TYPES  = ["Informational","Commercial","Navigational","Transactional"]
 INTENT_COLORS = {"Informational":"#6bffd8","Commercial":"#ff9bc4","Navigational":"#a89dff","Transactional":"#ffd46b"}
@@ -503,7 +503,7 @@ def generate_questions_from_keywords(engine_name: str, industry: str,
         try:
             client  = anthropic.Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY", ""))
             message = client.messages.create(
-                model="claude-sonnet-4-20250514",
+                model="claude-sonnet-4-6",
                 max_tokens=2500,
                 messages=[{"role": "user", "content": prompt}]
             )
@@ -719,6 +719,122 @@ No explanation."""
                                   answer_text, re.IGNORECASE))
             if cnt: out[brand] = cnt
         return out
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# RECOMMENDATION & POSITION DETECTION (Claude Haiku)
+# ─────────────────────────────────────────────────────────────────────────────
+def analyze_recommendation_position(answer_text: str, brands: list,
+                                    industry: str) -> dict:
+    """
+    For each brand, detect:
+      - whether it is RECOMMENDED (not just mentioned)
+      - position in the recommendation list (1, 2, 3, or 4+ for lower)
+    Returns: {brand: {"recommended": bool, "position": int|null, "context": str}}
+    """
+    if not answer_text.strip():
+        return {}
+    try:
+        client = get_anthropic()
+        prompt = f"""You are analysing an AI-generated answer about the {industry} industry in India.
+
+Answer:
+\"\"\"
+{answer_text[:3000]}
+\"\"\"
+
+Brands to analyse: {", ".join(brands)}
+
+For EACH brand that appears in the answer, determine:
+1. Is it RECOMMENDED? (i.e., the AI explicitly suggests/recommends/endorses it — not just mentioned as context, history, or negative example)
+2. If recommended, what POSITION is it in the recommendation list? (1 = first recommended, 2 = second, etc. Use null if not recommended)
+3. A short context quote (max 15 words) showing how it's mentioned
+
+Return ONLY valid JSON. Only include brands that actually appear:
+{{
+  "Brand Name": {{"recommended": true, "position": 1, "context": "short quote from answer"}},
+  "Other Brand": {{"recommended": false, "position": null, "context": "short quote"}}
+}}
+Return {{}} if no tracked brands appear. No explanation, JSON only."""
+        msg = client.messages.create(
+            model="claude-haiku-4-5-20251001",
+            max_tokens=500,
+            messages=[{"role": "user", "content": prompt}]
+        )
+        raw = re.sub(r"```json|```", "", msg.content[0].text.strip()).strip()
+        match = re.search(r"\{.*\}", raw, re.DOTALL)
+        if match:
+            return json.loads(match.group(0))
+        return {}
+    except Exception:
+        return {}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# ANSWER ACCURACY CHECK (Claude Haiku)
+# ─────────────────────────────────────────────────────────────────────────────
+IXIGO_GROUND_TRUTH = """ixigo (Le Travenues Technology Ltd) — verified facts:
+- Founded: 2007 by Aloke Bajpai and Rajnish Kumar, headquartered in Gurugram, India
+- Listed on NSE/BSE (IPO June 2024)
+- Core products: Flight booking, Train booking (IRCTC authorized agent — one of India's largest), Bus booking, Hotels
+- Unique features: Price alerts, Fare calendar, AI-powered trip planner, ConfirmTkt (train berth prediction)
+- Serves both domestic AND international flights
+- Has a mobile app (Android + iOS) with 10+ crore (100M+) downloads
+- Partners: IRCTC official partner for train tickets
+- Revenue model: OTA commissions + ancillary (insurance, meals, cab)
+- Target audience: Price-conscious Indian travellers, Tier 2/3 city users
+- NOT primarily a hotel platform — hotels are secondary to flights+trains
+- Operates under brand name ixigo; parent company is Le Travenues Technology"""
+
+def check_answer_accuracy(answer_text: str, question: str,
+                          primary_brand: str = "ixigo") -> list:
+    """
+    Fact-check statements about the primary brand in an AI answer.
+    Returns list of {claim, verdict, detail} dicts.
+    verdict: 'correct' | 'incorrect' | 'outdated' | 'missing' | 'hallucination'
+    """
+    if not answer_text.strip() or primary_brand.lower() not in answer_text.lower():
+        return []
+    ground_truth = IXIGO_GROUND_TRUTH if primary_brand.lower() == "ixigo" else ""
+    if not ground_truth:
+        return []
+    try:
+        client = get_anthropic()
+        prompt = f"""You are a fact-checker for AEO (Answer Engine Optimization).
+
+Question asked: "{question}"
+
+AI Answer:
+\"\"\"
+{answer_text[:3000]}
+\"\"\"
+
+Verified facts about {primary_brand}:
+{ground_truth}
+
+Task: Find all statements in the answer that are about {primary_brand}. For each statement:
+- Judge its accuracy against the verified facts
+- Mark as: 'correct', 'incorrect', 'outdated', 'missing' (important fact omitted), or 'hallucination'
+
+Only report claims that are checkable against the provided facts. Skip generic statements.
+Return ONLY a JSON array (max 6 items):
+[
+  {{"claim": "short description of the claim", "verdict": "correct|incorrect|outdated|missing|hallucination", "detail": "brief explanation"}}
+]
+Return [] if {primary_brand} is not meaningfully discussed. No explanation, JSON only."""
+        msg = client.messages.create(
+            model="claude-haiku-4-5-20251001",
+            max_tokens=600,
+            messages=[{"role": "user", "content": prompt}]
+        )
+        raw = re.sub(r"```json|```", "", msg.content[0].text.strip()).strip()
+        match = re.search(r"\[.*?\]", raw, re.DOTALL)
+        if match:
+            items = json.loads(match.group(0))
+            return [i for i in items if isinstance(i, dict) and i.get("verdict")]
+        return []
+    except Exception:
+        return []
 
 # ─────────────────────────────────────────────────────────────────────────────
 # HISTORY (Week-on-Week)
@@ -950,6 +1066,7 @@ if not selected_engines:
 # ─────────────────────────────────────────────────────────────────────────────
 for k, v in [("keywords", None), ("questions", None),
              ("answers", {}), ("brand_mentions", {}), ("answer_sources", {}),
+             ("recommendation_data", {}), ("accuracy_data", []),
              ("ts", 0), ("city_scope", ""), ("industry_input_val", "")]:
     if k not in st.session_state:
         st.session_state[k] = v
@@ -961,6 +1078,7 @@ if run_btn:
     st.session_state.update({
         "ts": int(time.time()), "answers": {},
         "brand_mentions": {}, "answer_sources": {},
+        "recommendation_data": {}, "accuracy_data": [],
         "questions": None, "keywords": None
     })
     total_steps = 1 + len(selected_engines)
@@ -1031,9 +1149,10 @@ if st.session_state.questions and st.session_state.keywords:
     st.markdown("<br>", unsafe_allow_html=True)
 
     # ── TABS ─────────────────────────────────────────────────────────────────
-    tab_kw, tab_q, tab_a, tab_bm, tab_ana, tab_wow = st.tabs([
+    tab_kw, tab_q, tab_a, tab_bm, tab_rec, tab_acc, tab_ana, tab_wow = st.tabs([
         "🔑 Keywords", "❓ Questions", "💬 Answers",
-        "🏷️ Brand Mentions", "📊 Analytics", "📈 Week-on-Week"
+        "🏷️ Brand Mentions", "📍 Recommendations", "✅ Answer Accuracy",
+        "📊 Analytics", "📈 Week-on-Week"
     ])
 
     # =========================================================================
@@ -1161,6 +1280,27 @@ if st.session_state.questions and st.session_state.keywords:
                                 st.session_state.brand_mentions[brand]["total"]    += cnt
                                 st.session_state.brand_mentions[brand]["weighted"] += cnt * imp
                                 st.session_state.brand_mentions[brand]["engines"][eng] += cnt
+                            # Recommendation & position analysis
+                            rec_data = analyze_recommendation_position(ans, selected_brands, industry_choice)
+                            for brand, rec_info in rec_data.items():
+                                rk = (eng, qtext, brand)
+                                st.session_state.recommendation_data[rk] = {
+                                    **rec_info,
+                                    "engine": eng,
+                                    "question": qtext,
+                                    "brand": brand,
+                                    "importance": imp,
+                                }
+                            # Accuracy check for primary brand
+                            primary = selected_brands[0] if selected_brands else ""
+                            if primary:
+                                acc_items = check_answer_accuracy(ans, qtext, primary)
+                                for item in acc_items:
+                                    st.session_state.accuracy_data.append({
+                                        **item,
+                                        "engine": eng,
+                                        "question": qtext,
+                                    })
                         except Exception as e:
                             st.session_state.answers[ck] = f"⚠️ Error: {e}"
                         p.empty(); s.empty()
@@ -1238,6 +1378,25 @@ if st.session_state.questions and st.session_state.keywords:
                                         st.session_state.brand_mentions[brand]["engines"][engine] += cnt
                                 except Exception as e:
                                     st.error(str(e))
+                            else:
+                                try:
+                                    rec_data = analyze_recommendation_position(
+                                        ans, selected_brands, industry_choice)
+                                    for brand, rec_info in rec_data.items():
+                                        rk = (engine, qtext, brand)
+                                        st.session_state.recommendation_data[rk] = {
+                                            **rec_info,
+                                            "engine": engine, "question": qtext,
+                                            "brand": brand,
+                                            "importance": q_item.get("importance_score", 0.3),
+                                        }
+                                    primary = selected_brands[0] if selected_brands else ""
+                                    if primary:
+                                        for item in check_answer_accuracy(ans, qtext, primary):
+                                            st.session_state.accuracy_data.append({
+                                                **item, "engine": engine, "question": qtext})
+                                except Exception:
+                                    pass
 
         if st.session_state.answers:
             a_csv = "Engine,Keyword,Keyword Rank,Intent,Importance,Question,Answer\n"
@@ -1314,7 +1473,285 @@ if st.session_state.questions and st.session_state.keywords:
                 mime="text/csv")
 
     # =========================================================================
-    # TAB 4 — ANALYTICS
+    # TAB 4 — RECOMMENDATIONS & POSITION
+    # =========================================================================
+    with tab_rec:
+        rec_all = st.session_state.get("recommendation_data", {})
+        if not rec_all:
+            st.info("📍 Enable **Auto-fetch answers** and run to populate recommendation & position data.")
+        else:
+            rec_list = list(rec_all.values())
+            total_answers = len(st.session_state.answers)
+            # Per-brand aggregation
+            brand_rec_stats = {}  # brand → {rec_count, positions, engines, total_appearances}
+            for r in rec_list:
+                b = r["brand"]
+                if b not in brand_rec_stats:
+                    brand_rec_stats[b] = {"rec": 0, "positions": [], "engines": defaultdict(int),
+                                          "total": 0, "not_rec": 0}
+                brand_rec_stats[b]["total"] += 1
+                if r.get("recommended"):
+                    brand_rec_stats[b]["rec"] += 1
+                    pos = r.get("position")
+                    if pos:
+                        brand_rec_stats[b]["positions"].append(pos)
+                    brand_rec_stats[b]["engines"][r["engine"]] += 1
+                else:
+                    brand_rec_stats[b]["not_rec"] += 1
+
+            # KPI strip
+            primary = selected_brands[0] if selected_brands else ""
+            pb = brand_rec_stats.get(primary, {})
+            pb_rec   = pb.get("rec", 0)
+            pb_total = pb.get("total", 0)
+            pb_pct   = round(pb_rec / pb_total * 100) if pb_total else 0
+            pb_pos   = pb.get("positions", [])
+            pb_avg   = round(sum(pb_pos) / len(pb_pos), 1) if pb_pos else "—"
+            pb_p1    = sum(1 for p in pb_pos if p == 1)
+            pb_p1_pct= round(pb_p1 / pb_total * 100) if pb_total else 0
+
+            kc = st.columns(4)
+            for col, (num, lbl, color) in zip(kc, [
+                (f"{pb_pct}%",  f"{primary} Recommendation Rate",   "#10b981"),
+                (f"{pb_avg}",   f"{primary} Avg Recommendation Rank","#f59e0b"),
+                (f"{pb_p1_pct}%", f"{primary} Ranked #1 Rate",       "#6358ff"),
+                (f"{pb_total}", f"Answers Analysed",                  "#0ea5e9"),
+            ]):
+                col.markdown(
+                    f'<div style="background:#fff;border-radius:14px;padding:1rem 1.2rem;'
+                    f'box-shadow:0 2px 14px rgba(99,88,255,.1);border:1.5px solid rgba(99,88,255,.1);">'
+                    f'<div style="font-family:Syne,sans-serif;font-size:1.8rem;font-weight:800;'
+                    f'background:linear-gradient(135deg,{color},{color}99);'
+                    f'-webkit-background-clip:text;-webkit-text-fill-color:transparent;">{num}</div>'
+                    f'<div style="font-size:.7rem;color:var(--muted);font-weight:600;margin-top:3px;">{lbl}</div>'
+                    f'</div>',
+                    unsafe_allow_html=True
+                )
+
+            st.markdown("<br>", unsafe_allow_html=True)
+            rc1, rc2 = st.columns(2)
+
+            with rc1:
+                # Recommendation rate per brand
+                sorted_brands_rec = sorted(
+                    brand_rec_stats.items(),
+                    key=lambda x: -(x[1]["rec"] / x[1]["total"] if x[1]["total"] else 0)
+                )
+                rows = ""
+                for b, s in sorted_brands_rec:
+                    rate = round(s["rec"] / s["total"] * 100) if s["total"] else 0
+                    color = "linear-gradient(90deg,#ff6b00,#ff9d00)" if b == primary else "linear-gradient(90deg,#6358ff88,#6358ff)"
+                    rows += bar_row_html(b, rate, 100, color, "%")
+                st.markdown(
+                    f'<div class="ana"><div class="ana-title">⭐ Recommendation Rate per Brand (%)</div>{rows}</div>',
+                    unsafe_allow_html=True)
+
+                # Position distribution for primary brand
+                if pb_pos:
+                    pos_dist = {1: 0, 2: 0, 3: 0, 4: 0}
+                    for p in pb_pos:
+                        pos_dist[min(p, 4)] += 1
+                    max_p = max(pos_dist.values(), default=1)
+                    pos_rows = (
+                        bar_row_html("🥇 Position 1", pos_dist[1], max_p, "linear-gradient(90deg,#f59e0b,#fbbf24)", " times") +
+                        bar_row_html("🥈 Position 2", pos_dist[2], max_p, "linear-gradient(90deg,#94a3b8,#cbd5e1)", " times") +
+                        bar_row_html("🥉 Position 3", pos_dist[3], max_p, "linear-gradient(90deg,#cd7c4b,#e8a87c)", " times") +
+                        bar_row_html("Lower",         pos_dist[4], max_p, "linear-gradient(90deg,#6358ff44,#6358ff88)", " times")
+                    )
+                    st.markdown(
+                        f'<div class="ana"><div class="ana-title">📍 {primary} — Position Distribution</div>{pos_rows}</div>',
+                        unsafe_allow_html=True)
+
+            with rc2:
+                # Average position per brand
+                avg_rows = ""
+                brand_avgs = []
+                for b, s in brand_rec_stats.items():
+                    pos = s.get("positions", [])
+                    if pos:
+                        avg = round(sum(pos) / len(pos), 1)
+                        brand_avgs.append((b, avg))
+                brand_avgs.sort(key=lambda x: x[1])
+                max_avg = max((a for _, a in brand_avgs), default=4)
+                for b, avg in brand_avgs:
+                    color = "linear-gradient(90deg,#ff6b00,#ff9d00)" if b == primary else "linear-gradient(90deg,#6358ff88,#6358ff)"
+                    avg_rows += bar_row_html(b, avg, max_avg, color)
+                if avg_rows:
+                    st.markdown(
+                        f'<div class="ana"><div class="ana-title">📉 Avg Recommendation Position (lower = better)</div>{avg_rows}</div>',
+                        unsafe_allow_html=True)
+
+                # Mentioned but not recommended
+                not_rec_rows = ""
+                sorted_not_rec = sorted(brand_rec_stats.items(), key=lambda x: -x[1]["not_rec"])
+                max_nr = max((s["not_rec"] for _, s in sorted_not_rec), default=1)
+                for b, s in sorted_not_rec:
+                    if s["not_rec"] > 0:
+                        color = "linear-gradient(90deg,#ef444488,#ef4444)" if b == primary else "linear-gradient(90deg,#f59e0b88,#f59e0b)"
+                        not_rec_rows += bar_row_html(b, s["not_rec"], max_nr, color, " times")
+                if not_rec_rows:
+                    st.markdown(
+                        f'<div class="ana"><div class="ana-title">⚠️ Mentioned But NOT Recommended</div>{not_rec_rows}</div>',
+                        unsafe_allow_html=True)
+
+            # Full recommendation table
+            st.markdown("<br>", unsafe_allow_html=True)
+            ths = "padding:.4rem .5rem;font-family:'Syne',sans-serif;font-size:.6rem;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);"
+            rows_html = ""
+            for r in sorted(rec_list, key=lambda x: (x["brand"], x["engine"])):
+                if not r.get("recommended") and not r.get("context"):
+                    continue
+                rec_badge = (
+                    '<span style="background:rgba(16,185,129,.12);color:#059669;padding:2px 9px;border-radius:8px;font-size:.65rem;font-weight:700;">⭐ Rec</span>'
+                    if r.get("recommended") else
+                    '<span style="background:rgba(136,136,187,.08);color:var(--muted);padding:2px 9px;border-radius:8px;font-size:.65rem;font-weight:700;">— Mentioned</span>'
+                )
+                pos_str = f"#{r['position']}" if r.get("position") else "—"
+                cfg_ = ENGINES.get(r["engine"], {})
+                eng_color = cfg_.get("color", "#6358ff")
+                is_primary = r["brand"] == primary
+                brand_style = "font-weight:800;color:#ff6b00;" if is_primary else ""
+                rows_html += (
+                    f'<tr style="border-bottom:1px solid var(--border);">'
+                    f'<td style="padding:.35rem .5rem;font-size:.78rem;{brand_style}">{r["brand"]}</td>'
+                    f'<td style="padding:.35rem .5rem;font-size:.72rem;color:{eng_color};font-weight:600;">{cfg_.get("icon","")} {r["engine"]}</td>'
+                    f'<td style="padding:.35rem .5rem;">{rec_badge}</td>'
+                    f'<td style="padding:.35rem .5rem;font-size:.8rem;font-weight:700;text-align:center;">{pos_str}</td>'
+                    f'<td style="padding:.35rem .5rem;font-size:.72rem;color:var(--muted);font-style:italic;">"{ r.get("context","")[:60] }"</td>'
+                    f'</tr>'
+                )
+            if rows_html:
+                st.markdown(f"""
+                <div class="ana">
+                  <div class="ana-title">📋 Full Recommendation Detail</div>
+                  <table style="width:100%;border-collapse:collapse;">
+                    <thead><tr>
+                      <th style="{ths}text-align:left;">Brand</th>
+                      <th style="{ths}">Engine</th>
+                      <th style="{ths}">Status</th>
+                      <th style="{ths}text-align:center;">Position</th>
+                      <th style="{ths}">Context</th>
+                    </tr></thead>
+                    <tbody>{rows_html}</tbody>
+                  </table>
+                </div>""", unsafe_allow_html=True)
+
+            # Download
+            rec_csv = "Brand,Engine,Recommended,Position,Context,Question\n"
+            for r in rec_list:
+                rec_csv += (f'"{r["brand"]}",{r["engine"]},{r.get("recommended",False)},'
+                            f'{r.get("position","")},"{r.get("context","").replace(chr(34),chr(34)*2)}",'
+                            f'"{r["question"].replace(chr(34),chr(34)*2)}"\n')
+            st.download_button("📥 Download Recommendations CSV", data=rec_csv,
+                file_name=f"recommendations_{datetime.now().strftime('%Y%m%d_%H%M')}.csv",
+                mime="text/csv")
+
+    # =========================================================================
+    # TAB 5 — ANSWER ACCURACY
+    # =========================================================================
+    with tab_acc:
+        acc_all = st.session_state.get("accuracy_data", [])
+        primary = selected_brands[0] if selected_brands else "ixigo"
+        if not acc_all:
+            st.info(f"✅ Enable **Auto-fetch answers** and run to see accuracy fact-checks for **{primary}**.")
+            if primary.lower() != "ixigo":
+                st.warning("ℹ️ Built-in ground truth is configured for ixigo. For other brands, the accuracy checker will still run but without a detailed fact profile.")
+        else:
+            VERDICT_CONFIG = {
+                "correct":      {"label": "✅ Correct",      "bg": "rgba(16,185,129,.1)",  "color": "#059669"},
+                "incorrect":    {"label": "❌ Incorrect",    "bg": "rgba(239,68,68,.08)",   "color": "#dc2626"},
+                "hallucination":{"label": "🚨 Hallucination","bg": "rgba(239,68,68,.12)",   "color": "#b91c1c"},
+                "outdated":     {"label": "⏰ Outdated",     "bg": "rgba(245,158,11,.1)",   "color": "#b45309"},
+                "missing":      {"label": "⚠️ Missing",      "bg": "rgba(99,88,255,.08)",   "color": "#6358ff"},
+            }
+            # KPI counts
+            verdict_counts = defaultdict(int)
+            for a in acc_all:
+                verdict_counts[a.get("verdict", "correct")] += 1
+            total_claims = len(acc_all)
+            correct_n    = verdict_counts.get("correct", 0)
+            accuracy_pct = round(correct_n / total_claims * 100) if total_claims else 0
+
+            ack = st.columns(5)
+            for col, (verdict, cfg_v) in zip(ack, VERDICT_CONFIG.items()):
+                n = verdict_counts.get(verdict, 0)
+                col.markdown(
+                    f'<div style="background:{cfg_v["bg"]};border:1.5px solid {cfg_v["color"]}33;'
+                    f'border-radius:14px;padding:.9rem 1rem;text-align:center;">'
+                    f'<div style="font-family:Syne,sans-serif;font-size:1.6rem;font-weight:800;color:{cfg_v["color"]};">{n}</div>'
+                    f'<div style="font-size:.65rem;color:var(--muted);font-weight:700;margin-top:2px;">{cfg_v["label"]}</div>'
+                    f'</div>',
+                    unsafe_allow_html=True
+                )
+
+            st.markdown(f"<br><div style='font-size:.82rem;color:var(--muted);'>Overall accuracy: <b style='color:var(--text);font-size:1rem;'>{accuracy_pct}%</b> ({correct_n}/{total_claims} claims verified correct) · Primary brand: <b style='color:#6358ff;'>{primary}</b></div>", unsafe_allow_html=True)
+            st.markdown("<br>", unsafe_allow_html=True)
+
+            # Filter by verdict
+            ac1, ac2 = st.columns(2)
+            f_verdict = ac1.selectbox("Filter by Verdict", ["All"] + list(VERDICT_CONFIG.keys()), key="f_verdict")
+            f_engine_acc = ac2.selectbox("Filter by Engine", ["All"] + selected_engines, key="f_engine_acc")
+
+            filtered_acc = acc_all
+            if f_verdict != "All":     filtered_acc = [a for a in filtered_acc if a.get("verdict") == f_verdict]
+            if f_engine_acc != "All":  filtered_acc = [a for a in filtered_acc if a.get("engine") == f_engine_acc]
+
+            # Display cards
+            for a in filtered_acc:
+                v = a.get("verdict", "correct")
+                cfg_v = VERDICT_CONFIG.get(v, VERDICT_CONFIG["correct"])
+                eng_cfg = ENGINES.get(a.get("engine", ""), {})
+                eng_color = eng_cfg.get("color", "#6358ff")
+                eng_icon  = eng_cfg.get("icon", "🔍")
+                st.markdown(
+                    f'<div style="background:{cfg_v["bg"]};border:1.5px solid {cfg_v["color"]}44;'
+                    f'border-radius:12px;padding:.8rem 1rem;margin-bottom:.5rem;">'
+                    f'<div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:5px;">'
+                    f'<span style="background:{cfg_v["bg"]};color:{cfg_v["color"]};border:1px solid {cfg_v["color"]}66;'
+                    f'padding:2px 10px;border-radius:8px;font-size:.65rem;font-weight:800;">{cfg_v["label"]}</span>'
+                    f'<span style="font-size:.68rem;color:{eng_color};font-weight:700;">{eng_icon} {a.get("engine","")}</span>'
+                    f'</div>'
+                    f'<div style="font-size:.82rem;font-weight:600;color:var(--text);margin-bottom:3px;">{a.get("claim","")}</div>'
+                    f'<div style="font-size:.76rem;color:var(--text2);line-height:1.5;">{a.get("detail","")}</div>'
+                    f'<div style="font-size:.65rem;color:var(--muted);margin-top:5px;font-style:italic;">Q: "{a.get("question","")[:80]}"</div>'
+                    f'</div>',
+                    unsafe_allow_html=True
+                )
+
+            if not filtered_acc:
+                st.info("No claims match the current filter.")
+
+            # Accuracy by engine
+            st.markdown("<br>", unsafe_allow_html=True)
+            eng_acc_stats = {}
+            for a in acc_all:
+                e = a.get("engine", "")
+                if e not in eng_acc_stats:
+                    eng_acc_stats[e] = {"correct": 0, "total": 0}
+                eng_acc_stats[e]["total"] += 1
+                if a.get("verdict") == "correct":
+                    eng_acc_stats[e]["correct"] += 1
+            eng_acc_rows = ""
+            for e, s in sorted(eng_acc_stats.items(), key=lambda x: -(x[1]["correct"]/x[1]["total"] if x[1]["total"] else 0)):
+                pct = round(s["correct"] / s["total"] * 100) if s["total"] else 0
+                cfg_ = ENGINES.get(e, {})
+                eng_acc_rows += bar_row_html(f"{cfg_.get('icon','')} {e}", pct, 100, cfg_.get("color", "#6358ff"), "%")
+            if eng_acc_rows:
+                st.markdown(f'<div class="ana"><div class="ana-title">🤖 Accuracy by Engine</div>{eng_acc_rows}</div>', unsafe_allow_html=True)
+
+            # Download
+            acc_csv = "Engine,Verdict,Claim,Detail,Question\n"
+            for a in acc_all:
+                acc_csv += (f'{a.get("engine","")},{a.get("verdict","")},'
+                            f'"{a.get("claim","").replace(chr(34),chr(34)*2)}",'
+                            f'"{a.get("detail","").replace(chr(34),chr(34)*2)}",'
+                            f'"{a.get("question","").replace(chr(34),chr(34)*2)}"\n')
+            st.download_button("📥 Download Accuracy Report CSV", data=acc_csv,
+                file_name=f"accuracy_{datetime.now().strftime('%Y%m%d_%H%M')}.csv",
+                mime="text/csv")
+
+    # =========================================================================
+    # TAB 5 — ANALYTICS
     # =========================================================================
     with tab_ana:
         col1, col2 = st.columns(2)
