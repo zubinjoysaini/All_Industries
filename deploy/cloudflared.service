@@ -1,0 +1,22 @@
+[Unit]
+# Persistent Cloudflare quick-tunnel for the AEO demo.
+# Gives an https://<random>.trycloudflare.com link with no domain / no certs.
+# NOTE: the URL is assigned when the tunnel starts and stays fixed WHILE this
+# service runs. It changes if the service restarts — so start it once ahead of
+# your demo and read the URL from:  journalctl -u cloudflared -n 20
+#
+# Install: sudo cp deploy/cloudflared.service /etc/systemd/system/
+#          sudo systemctl daemon-reload && sudo systemctl enable --now cloudflared
+#          journalctl -u cloudflared -f      # watch for the trycloudflare.com URL
+After=network.target aeo.service
+Requires=aeo.service
+
+[Service]
+Type=simple
+# Point at the app directly (8520), or at nginx (80) if you add the password gate.
+ExecStart=/usr/local/bin/cloudflared tunnel --no-autoupdate --url http://localhost:8520
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

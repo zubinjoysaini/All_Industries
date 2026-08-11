@@ -1,0 +1,26 @@
+[Unit]
+# systemd service: keeps the Streamlit app running + restarts on crash/reboot.
+# Install to /etc/systemd/system/aeo.service, then:
+#   sudo systemctl daemon-reload && sudo systemctl enable --now aeo
+Description=ixigo AEO Console (Streamlit)
+After=network.target
+
+[Service]
+Type=simple
+# adjust User + paths to your VPS
+User=aeo
+WorkingDirectory=/opt/aeo/All_Industries
+# .env (API keys) lives here; loaded by the app via python-dotenv
+EnvironmentFile=/opt/aeo/All_Industries/.env
+ExecStart=/opt/aeo/venv/bin/streamlit run ixigo_aeo_v2.py \
+  --server.port 8520 \
+  --server.address 127.0.0.1 \
+  --server.headless true \
+  --server.enableCORS false \
+  --server.enableXsrfProtection true \
+  --browser.gatherUsageStats false
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
